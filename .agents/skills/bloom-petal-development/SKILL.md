@@ -21,14 +21,32 @@ typed infrastructure.
 4. Preserve unrelated work in a dirty worktree.
 
 When starting a new Petal, prefer the canonical `petal new` scaffold and adapt
-its generated structure instead of inventing a parallel layout:
+its generated structure instead of inventing a parallel layout. The CLI and
+SDK are released together as `vX.Y.Z` tags of the petal repository, not on
+crates.io. Install the CLI of the release you will build against:
 
 ```sh
+cargo install --locked --git https://github.com/bloom-directory/petal --tag v<version> bloom-petal-cli
 petal new <petal-name> <destination>
 ```
 
 The command refuses an existing destination. Do not replace an existing
 repository with a fresh scaffold.
+
+The scaffold pins the SDK to that tag in `route/Cargo.toml`, with
+`host-error-detail` on, and the tag is the Petal's only SDK version:
+
+- `scripts/petal.sh` runs the CLI of the SDK commit `route/Cargo.lock` pins,
+  installing it and its `wasm-tools` on first use. It refuses a commit the
+  tag does not name, and a commit pin that is not on the SDK repository's
+  `master` or a release tag;
+- `scripts/build.sh`, CI and the release workflow go through it;
+- `petal build` refuses an SDK of another version than its own.
+
+To upgrade, change the tag, run
+`cargo update --manifest-path route/Cargo.toml -p bloom-petal-sdk`, and
+refresh this skill with `scripts/petal.sh skill --root .`. `petal build` and
+`petal check` warn while it is stale.
 
 ## Resolve the product and trust contract
 
@@ -235,6 +253,49 @@ route path or filename and asking shared code to infer the operation. A small
 amount of repetition in route files is preferable to hidden coupling through
 dynamic dispatch.
 
+Take contract-level infrastructure from the SDK; do not write it again or
+copy it from another Petal:
+
+- Route errors: `petal::not_found`, `denied`, `invalid` and `backend`. For a
+  failed host call, `petal::host_error(&err)` picks the code from Bloom's
+  status and, with `host-error-detail`, keeps the reason after Bloom's
+  `not found:`, `denied:`, `permission denied:` or `invalid:` label. A
+  message that names no status is kept whole. Call it straight after the
+  failing call. A backend failure whose text says `not found`, `denied`,
+  `permission` or `invalid` is classified as that status and keeps only the
+  status: a disk fault saying `Permission denied` becomes `-2`. Map such
+  errors yourself where that would mislead, as on a chain read.
+- Store: `store_get_opt` for a key that may be missing, `store_get_secret`
+  for a value written with `secret = true`, and
+  `petal::store::{get_json, put_json, put_json_new, list_names}` for JSON
+  records, secret ones at `creds` or under `creds/` included. Keep secrets
+  under `creds/`: `store_del` and `store_list` reach the secret namespace only
+  at `creds` and under `creds/`. The JSON helpers' errors never quote a stored
+  value. Where you decode stored bytes yourself, do the same: report the key
+  and serde's line and column, not serde's text, which can quote the value.
+- Chain: `eth_call(chain, to, data)`.
+- Amounts: `petal::units::{parse_units, format_units}`, on decimal strings.
+- Ids: `petal::validate_record_id` before an id reaches a store key or path.
+- The account: `petal::wallet_account(ctx)`, `account.address_evm_from(host)`,
+  and `claim.sign_request(&account, …)`; a claim takes the account, never a
+  wallet id. List a `[wallet]` directory with `petal::account_listing!()`;
+  Bloom lists wallets itself.
+
+Each host call above is a method of `petal::host::Host`, and each
+`petal::store` function has a `_with` form that takes one. Code in the route
+crate that calls Bloom takes a `&mut impl petal::host::Host` and calls it,
+as in `host.store_get_opt(&key, max_bytes)` or
+`petal::store::get_json_with(host, &key, max_bytes)`, instead of calling
+`petal::sdk`, which cannot run off `wasm32`. A route file passes
+`petal::host::BloomHost`. A test passes
+`petal::testing::FakeHost`: seed its store and files, script the HTTP, chain,
+signing and outbox replies, including Bloom's refusal messages, then assert
+on `host.calls()`. Do not define a host trait of your own. Write a fake of
+your own, as an `impl petal::host::Host`, only for what `FakeHost` cannot
+script, such as a signing, key or outbox reply computed from the request.
+`petal::testing`, `FakeHost`, `RouteCtx` and `wallet_account` included,
+needs the SDK's `testing` feature; enable it under `[dev-dependencies]` only.
+
 ## Declare least capabilities
 
 Keep three scopes distinct:
@@ -339,11 +400,12 @@ hash with SHA-256; no EVM or Solana transaction or message format uses it) and
 
 Through `bloom vfs write` (and MCP), Bloom runs a route's `write` synchronously
 and returns its error to the caller; a successful write means the handler
-finished, nothing more. Through the mount, a component route that exports
-`write` runs as a detached command: the SDK's write specs set `write_async`,
-and Bloom also sets it at install. The writer sees success at once, and a
-failure reaches only Machine's log. Record the outcome in a readable file
-rather than relying on the write's return.
+finished, nothing more. Through the mount, the write runs once its whole
+payload has arrived, and a failure reaches the writer only as its code's
+errno, with no message (see
+[Read why Bloom refused a call](#read-why-bloom-refused-a-call)). Record an
+outcome the caller needs later, such as an order id or a pending approval, in
+a readable file rather than relying on the write's return.
 
 A guest VFS call can never reach another Petal or re-enter its own: every
 `petals/…` path is denied, and wallet paths are limited to the selected
@@ -363,6 +425,41 @@ For side-effecting routes:
 Do not exercise production writes or material funds unless the user explicitly
 authorizes that environment and action.
 
+## Sign messages and typed data
+
+A payload whose first byte is `0x19`, under `secp256k1-keccak256-recoverable`,
+is an EIP-712 typed-data or EIP-191 personal message. Bloom signs one only
+through `sdk::sign_payload` with the exact selector, and only with a
+`bloom.message.review.v1` envelope as the request's `action`:
+
+```rust
+let mut request = claim.sign_request(&account, petal::SignSelector::Exact)?;
+let review = petal::MessageReview::eip712(typed_data).map_err(|e| petal::error(-4, e))?;
+request.action = Some(review.into_bytes());
+```
+
+`typed_data` is what `eth_signTypedData_v4` takes: exactly `types`,
+`primaryType`, `domain` and `message`. Broker rebuilds the preimage from it,
+refuses it unless it hashes to the payload, and shows the owner every typed
+field, so a Petal's own record in `action` is refused, and so is a message
+field the type does not declare. Write wide integers such as `uint256` amounts
+as decimal strings. `MessageReview` checks Broker's limits on size, nesting,
+types and the values shown, not each value against its type: test that the
+typed data hashes to the digest you sign with your EIP-712 library. Build the
+envelope from the same immutable fields on every retry, because Bloom binds
+the `action` bytes into the signing operation. Bloom refuses a message in
+`sign_payload_batch`, except under Polymarket's own classes; Safe
+confirmations carry Safe's own envelope. The rule is in Bloom's v0.5.0
+release set; earlier releases ignore the envelope.
+
+For a personal message, `MessageReview::personal(text)` takes the exact
+signed text. Bloom signs only UTF-8 text, so decode a `0x` hex message first.
+
+As for any signing route, the Petal's installer provenance must list the
+class, or Bloom refuses with `denied: installer provenance does not authorize
+<class>`. On a developer triad, enroll the Petal first, as described in
+[On a developer triad](#on-a-developer-triad).
+
 ## Protect sensitive material
 
 Private keys, derived agent keys, API secrets, bearer tokens, secret-store
@@ -379,8 +476,12 @@ should omit the host signing capability and the signing function must live
 behind a typed helper that cannot return key bytes to its caller. Treat the
 boundary between the secret namespace and the readable VFS as a hard wall and
 add tests that confirm public routes and packaged artifacts contain no secret
-value. Use the pinned SDK or host binding for secret reads; do not assume
-`petal::sdk::store_get` reads the secret namespace.
+value. Read a secret with `host.store_get_secret`, in the route crate's
+shared code and never in a route file; the scaffold's
+`scripts/check-route-architecture.sh` refuses it there, and refuses a route
+file that names the `creds` key or a key under `creds/`, which are in the
+secret namespace too. `store_get` reads the secret namespace only for `creds`
+and the keys under `creds/`.
 
 ## Validate in layers
 
@@ -389,7 +490,10 @@ Use the repository's pinned commands and scripts. At minimum:
 1. Format and run host-side unit tests.
 2. Run clippy or the repository's equivalent static checks.
 3. Run the repository's route-architecture source check.
-4. Run `petal build --root <root>` to compile every route component.
+4. Run `petal build --root <root>` to compile every route component. Run it
+   from the Petal root: Cargo reads `.cargo/config.toml` from the directory it
+   runs in, not from `--root`. It builds from the route workspace's
+   `Cargo.lock`, which the step 1 tests write; commit that lockfile.
 5. Run `petal check --root <root>` against the just-built components.
 6. Inspect changed components' imports and compare all three policy scopes.
 7. Run `petal package --root <root> --out <versioned>.petal.tar.gz` or the
@@ -406,9 +510,15 @@ Use the repository's pinned commands and scripts. At minimum:
 
 Do not use a successful host-crate build as evidence that route sources compile;
 route files are independently generated component crates. `petal check` does
-not rebuild, so do not use it against stale artifacts. Packaging checks built
-routes but does not fully validate `petal.toml` policy and does not replace
-route-level tests or a runtime VFS smoke test.
+not rebuild, so do not use it against stale artifacts. `petal package` rebuilds
+current sources before packaging, but does not fully validate `petal.toml`
+policy and does not replace route-level tests or a runtime VFS smoke test. A
+rebuild sees only the current environment: when the Petal's build command
+supplies compile-time values, such as a key read with `option_env!`, run that
+command and then `petal package --no-build`, which packages the components it
+produced. The reusable release workflow does this. `--no-build` refuses a
+component with no route controller, but like `petal check` it cannot tell that
+sources changed after the build, so run it straight after the build command.
 
 ## Run it in Bloom
 
@@ -433,33 +543,61 @@ Know what an install changes:
   the top-level `.git` and `.jj` directories and every directory named
   `target`, at any depth. Those are left out of the package itself, so never
   name a route directory `target`; a `.git` file, as in a Git worktree, is
-  included. `petal package` also leaves out the top-level `artifacts/`
-  directory and every `*.petal.tar` and `*.petal.tar.gz` file, so the archive
-  it writes, and the hash Bloom computes when it installs that archive, do not
-  include them. A stray `*.petal.tar` or `*.petal.tar.gz`, or a file under the
-  top-level `artifacts/`, therefore changes only the directory's hash
-  (`bloom petals build` regenerates `artifacts/routes/` and
-  `artifacts/build-manifest.json` before it hashes them). Any other changed or
-  added file, such as a stray note or `.zip`, changes the hash either way.
-  Pass a deliberate runtime tree or a validated runtime archive, rather than
-  the whole development checkout, when that is what you intend to ship.
-  Reproducibility depends on the pinned builder, dependency graph, compiler
-  and flags: compare actual component, composed-package and archive bytes
-  across directories instead of inferring identity from source commits or
-  checkout locations. The `petal build` released with this contract runs
-  `cargo generate-lockfile` on every build, so a newer compatible crate release
-  can change the components, and its components embed the absolute paths of
-  the checkout, the Cargo home and the Rust toolchain. Building the same
-  sources in another directory or on another machine, such as another clone,
-  CI or a GitHub source install, therefore gives a new hash. Propose
-  installer provenance and wallet policy only for the hash of the exact
+  included. Any changed or added file, such as a stray note, archive or
+  `.zip`, changes that hash (`bloom petals build` regenerates
+  `artifacts/routes/` and `artifacts/build-manifest.json` before it hashes
+  them). The archive `petal package` writes holds only the runtime inputs:
+  `petal.toml`, `README.md`, `AGENTS.md`, `petal/<name>/` (Bloom refuses any
+  other entry under `petal/`), the optional `components/`, `modules/` and
+  `wit/` package directories (route sidecars compose from the first two), and
+  the development skill at `.agents/skills/bloom-petal-development/SKILL.md`,
+  each under exactly that name, with each directory a real directory.
+  Other files change neither the archive nor the hash Bloom computes when it
+  installs it. Pass a deliberate runtime tree or a validated runtime archive,
+  rather than the whole development checkout, when that is what you intend to
+  ship. Reproducibility depends on the pinned builder, dependency graph,
+  compiler and flags: compare actual component, composed-package and archive
+  bytes across directories instead of inferring identity from source commits
+  or checkout locations. The `petal build` released with this contract builds
+  from the route workspace's committed `Cargo.lock`, refusing any change to the
+  dependency graph, and keeps the paths of the checkout, the Cargo home and
+  the Rust toolchain out of its components. It reaches the route crate through
+  a link inside its generated workspace, because Cargo hashes a path package's
+  absolute location into symbol names otherwise. The link points at the
+  deepest directory holding the Petal and its path dependencies, so a path
+  dependency outside the Petal makes the directory names below that point
+  part of the components, and a Cargo config `[patch]` to a local SDK ties
+  them to that SDK's location. Without those, the same sources, compiler and
+  flags give the same components in another directory; another compiler,
+  other flags or another builder give new ones.
+  The builder sets its release profile on the Cargo command line and
+  `CARGO_INCREMENTAL=0`, so `[profile.release]` and `build.incremental` in
+  Cargo config and `CARGO_PROFILE_RELEASE_*` variables do not change
+  components, but a per-package profile override does. Each build moves the
+  output it replaces under `target/petal-routes/staging/` and removes it only
+  when it holds exactly the components an earlier build recorded writing to
+  that output, apart from Finder's `.DS_Store`; it keeps anything else there,
+  such as a file it did not write, for you to inspect and delete. A build that
+  stops with an error removes what it staged; a killed one can leave its
+  directory there. With `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`
+  set, the builder adds its remapping to `CARGO_ENCODED_RUSTFLAGS`. Otherwise
+  it adds it to `CARGO_BUILD_RUSTFLAGS`, so target-specific rustflags, which
+  Cargo uses instead of `build.rustflags`, drop it. Cargo splits that
+  variable on whitespace, so for a path containing whitespace the builder uses
+  a `--config` array, which Cargo cannot merge into a string
+  `build.rustflags` from Cargo config. The build then stops before compiling
+  and says so; write that as an array.
+  Propose installer provenance and wallet policy only for the hash of the exact
   package that will be installed: the hash `bloom petals build` reports for
   the package directory you will install as it is (or for the archive it
   writes with `--out`), or, for a release built by the reusable release
   workflow, the `package_hash` in its `petal-release.json`. That is the
   package hash of the published archive's contents, not its `archive_sha256`,
   and Bloom checks it when it installs a release pinned in its built-in
-  catalog. Building does not enroll a hash. Wallet policy allows Petal
+  catalog. Building does not enroll a hash, and a packaged Bloom has no
+  command that enrolls one: it signs and derives keys only for the Petals its
+  installer catalogs. A developer build can enroll a local Petal (see
+  [On a developer triad](#on-a-developer-triad)). Wallet policy allows Petal
   packages by hash (`allowed_petal_packages`), so the owner approves a policy
   update for a new hash before its routes can sign, derive keys or stage
   transactions for that wallet; reads do not need it.
@@ -469,9 +607,10 @@ Know what an install changes:
   the previous release's format. Test against a fixture store it wrote,
   including settings and secrets.
 - A signing route is authorized only for the operation classes its installer
-  provenance record lists. Without that record the write fails with a plain
-  permission error; for `sign_payload` with the exact selector, Machine's log
-  names the reason (`installer provenance does not authorize <class>`). See
+  provenance record lists. Without that record Bloom denies the sign call. For
+  `sign_payload` with the exact selector, Machine's log names the reason, and
+  with `host-error-detail` so does `sdk::describe_error`:
+  `denied: installer provenance does not authorize <class>`. See
   [Troubleshoot a bare `permission denied`](#troubleshoot-a-bare-permission-denied).
 - `--force` is not a reinstall flag. It replaces or removes a package while
   sessions scoped to it are still active; those sessions then read
@@ -480,9 +619,10 @@ Know what an install changes:
   runs that command natively with the installing user's privileges and does
   not sandbox it, so keep the build non-interactive and dependency-light, and
   test installs by tag and by immutable commit. Bloom builds each install in a
-  fresh temporary checkout, so with this builder its hash differs on every
-  install and cannot be approved in advance; publish a release archive, and
-  install that archive, when the hash must be known before install.
+  fresh temporary checkout with the installing machine's toolchain and Cargo
+  config, so its hash depends on that machine and cannot be approved in
+  advance; publish a release archive, and install that archive, when the hash
+  must be known before install.
 
 Exercise the installed tree both through direct VFS
 (`bloom vfs ls|cat|write /petals/<name>/...`) and through a mounted daemon:
@@ -495,7 +635,7 @@ services start: `BLOOM_TRIAD_DEV_POLYMARKET_PACKAGE` and
 `BLOOM_TRIAD_DEV_HYPERLIQUID_PACKAGE`. `BLOOM_TRIAD_DEV_BUILD_PETALS=0` skips
 building the Hyperliquid package; the Polymarket package is installed as it is.
 Only the Hyperliquid hook also enrolls installer provenance. For any other Petal
-that signs, enroll it before launching:
+that signs, enroll it by hand:
 
 ```sh
 bloom init triad-enroll-developer-petal-provenance <developer-root>/config <root>
@@ -505,6 +645,12 @@ The command exists only in the `triad-dev-harness` build of `bloom` that
 `scripts/triad-dev-launch.sh` builds (`<bloom-checkout>/target/debug/bloom`); a
 packaged `bloom` does not have it.
 
+It reads the installer key and catalog in `<developer-root>/config`, which the
+launcher creates on its first run. On a new developer root it fails with
+`canonicalize developer triad config directory`, so launch once, stop the
+triad, enroll, and launch again. The launcher re-signs the catalog on every
+start and keeps locally enrolled records.
+
 Enrollment hashes the package directory the way `bloom petals install` does,
 from the components already built under `petal/<name>/`, so run `petal build`
 first and install the same files afterwards. Any file changed or added under
@@ -512,15 +658,47 @@ the root since enrollment changes the hash, and the provenance no longer
 matches. Machine and Broker read the catalog at startup, so enroll before the
 triad starts or restart it afterwards.
 
+The Hyperliquid hook takes any Petal directory with a route that signs or
+derives keys: it runs the Petal's `scripts/build.sh`, which `petal new` writes,
+enrolls the Petal once the config exists, before the services start, and
+installs it after they start. To do all three for your Petal in one launch, set
+`BLOOM_TRIAD_DEV_HYPERLIQUID_PACKAGE=<root>`. `BLOOM_TRIAD_DEV_BUILD_PETALS=0`
+skips the build, for a Petal without `scripts/build.sh`. Enrollment refuses a
+Petal with no such route and the launch stops, so add one to a `petal new`
+scaffold before you point the hook at it.
+
+## Read why Bloom refused a call
+
+With the SDK's `host-error-detail` feature, `petal::sdk::describe_error(&err)`
+reads `invalid: <reason>` where `err.message()` reads only `invalid`. Call it
+straight after the failing call: the next host call replaces the reason.
+`petal::host_error(&err)` is the route error with that message and the code
+of Bloom's status. On the mount a route error has no message and each code its
+own error: `-1` is ENOENT, `-2` EACCES, `-3` EINVAL and `-4` EIO. Reproduce
+with `bloom vfs cat` or `bloom vfs write`, which show the message of every
+code, `-2` included from Bloom v0.5.2. Bloom also keeps a failed write's
+message, with its `path` and `at_ms`, at `petals/<name>/last_error.json` until
+that path's next write succeeds or another failed write replaces it. Machine
+holds that record in memory, with at most 4096 bytes of the message, so a
+restart clears it. It is one record per Petal, which anyone who can read
+`petals/<name>/` can read, whichever wallet the write was for, and Bloom logs
+route errors too. So keep anything private, such as a ceremony link, out of
+every route error message.
+
 ## Troubleshoot a bare `permission denied`
 
-Bloom drops the message of every denial. A route response with code `-2`
-(`RouteError::Denied`) reaches the caller only as `permission denied`: EACCES
-on the mount, JSON-RPC `-32007` through `bloom vfs`. The SDK reports a host
-denial as `SdkError::Host(HostStatus::Denied)`, and the route chooses the code:
-a route that maps it to `-2` gives a bare `permission denied`, while SDK
-helpers such as `petal::read_store` return `-4`, which reaches the caller as
-`backend: denied` (EIO on the mount). Work through the candidates:
+From Bloom v0.5.2, a route response with code `-2` (`RouteError::Denied`)
+reaches a `bloom vfs` caller as JSON-RPC `-32007` with
+`permission denied: <message>`, and the mount reports only EACCES. Bloom
+v0.5.1 and earlier dropped the message through `bloom vfs` too. On v0.5.2, a
+bare `permission denied` through `bloom vfs` comes from a `-2` with an empty
+message or from a refusal Bloom makes itself, such as a refused route shape.
+The SDK reports a host denial as `SdkError::Host(HostStatus::Denied)`, and the
+route chooses the code: `petal::host_error` gives `-2` with the message
+`denied`, or `denied: <reason>` with `host-error-detail`, while SDK helpers
+such as `petal::read_store` return `-4`, which reaches the caller as
+`backend: denied`, followed by Bloom's reason with `host-error-detail` (EIO on
+the mount). Work through the candidates:
 
 - **Route shape.** A `[wallet]` not immediately followed by `[index]`, an
   `[index]` not immediately preceded by `[wallet]`, or a suffixed capture such
@@ -535,14 +713,21 @@ helpers such as `petal::read_store` return `-4`, which reaches the caller as
   signature, the owner-only `/petal-signing-requests/<id>.json` carries the
   `ceremony_url`; when the wallet policy must first allow the package hash, the
   id names that policy update instead. It becomes `permission denied` only when
-  the route returns `-2` for it, and then its message is lost, so record the
-  pending state in a readable file. After the owner approves, retry the exact
-  same write. A retry that changes the payload or the claim, including the
-  claim's nonce or effects, is a new request with its own approval. A retry
-  that keeps the claim but changes its `action` or `advisory` is refused
+  the route returns `-2` for it. The mount and Bloom before v0.5.2 then show no
+  message, so record the pending state in a readable file.
+  After the owner approves, retry the exact same write. A retry that changes
+  the payload or the claim, including the claim's nonce or effects, is a new
+  request with its own approval. A retry that keeps the claim but changes its
+  `action` or `advisory` is refused
   (`exact signing retry differs from its persisted operation identity`). A
-  retry before the owner approves is refused (`approval is not active`), and
-  one five minutes after the first attempt opens a new ceremony.
+  retry while the owner's ceremony is still open reports the same pending
+  request again. With the exact selector, once the ceremony ends without
+  approval, expired after five minutes or cancelled, every retry of that
+  request is refused (`approval is not active`): Bloom replays the request and
+  opens no second ceremony. To ask again, change the payload, for example with
+  a fresh quote, and tell the caller to start over rather than retry. A
+  reusable request is keyed by route, wallet and operation class, not by its
+  payload, so this does not describe it.
   Do not pass the pending action id back as `approval_hint`; a hint other than
   the derived request id is refused.
 - **One live ceremony per wallet.** While an owner ceremony is pending, a
@@ -583,13 +768,13 @@ helpers such as `petal::read_store` return `-4`, which reaches the caller as
   mismatch, `put_new` on an existing key, a VFS path outside the selected
   account or under `petals/`, and a chain method outside the read allowlist are
   denied without a log line.
-- **Mounted writes.** Through the mount, a write to a route runs
-  asynchronously: the writer sees success, and a failure reaches Machine's log
-  only at WARN as `mount.adapter.async_command_outcome_deferred`. Reproduce with
-  `bloom vfs write` to see the error. A write to a route without a write
-  handler fails the mount's access check with EACCES before the route runs;
-  through `bloom vfs` it is `invalid: mode unsupported`. A refused route shape
-  fails at once on the mount too, because its lookup is denied.
+- **Mounted writes.** Through the mount, a failed write to a route returns its
+  code's errno with no message, so a `-2` is a bare EACCES. Read the message
+  from `petals/<name>/last_error.json`, or reproduce with `bloom vfs write`.
+  A write to a route without a write handler fails the mount's access check
+  with EACCES before the route runs; through `bloom vfs` it is
+  `invalid: mode unsupported`. A refused route shape fails on the mount before
+  any write, because its lookup is denied.
 
 Machine's log is the place to look:
 

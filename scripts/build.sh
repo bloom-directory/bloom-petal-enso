@@ -2,7 +2,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PETAL_REV="7dd2722db5de305dd63ca4ed03591f3ab82fa40b"
 
 if [[ "${PETAL_COMPILE_TIME_SECRET+x}" == "x" ]]; then
   if [[ -z "$PETAL_COMPILE_TIME_SECRET" ]]; then
@@ -23,18 +22,7 @@ fi
 # before it gets a chance to regenerate them.
 rm -rf -- "$ROOT/artifacts"
 
-# Build with an explicitly supplied CLI, otherwise with the one pinned at
-# PETAL_REV, never whichever `petal` happens to be first on PATH.
-if [[ -n "${PETAL_BIN:-}" ]]; then
-  petal_bin="$PETAL_BIN"
-else
-  tool_root="$ROOT/target/petal-tool"
-  cargo install \
-    --git https://github.com/bloom-directory/petal \
-    --rev "$PETAL_REV" \
-    --locked \
-    --root "$tool_root" \
-    bloom-petal-cli
-  petal_bin="$tool_root/bin/petal"
-fi
-"$petal_bin" build --root "$ROOT"
+# Build every route component into petal/enso/. The release workflow runs
+# this with PETAL_BIN set to the CLI it built; elsewhere scripts/petal.sh runs
+# the CLI of this Petal's SDK release.
+exec "$ROOT/scripts/petal.sh" build

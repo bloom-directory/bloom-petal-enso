@@ -190,7 +190,7 @@ floor need a new review before refresh.
 scripts/check-route-architecture.sh
 cargo test --manifest-path route/Cargo.toml
 scripts/build.sh
-petal check --root .
+scripts/petal.sh check
 ```
 
 ## Account-scoped routes

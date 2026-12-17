@@ -8,8 +8,8 @@ Never run a live-money swap without explicit user authorization.
 
 Petals are authored against the `bloom-petal-development` skill. It is
 vendored at `.agents/skills/bloom-petal-development/SKILL.md`, byte for byte
-from the contract crate of the pinned Petal CLI
-(`7dd2722db5de305dd63ca4ed03591f3ab82fa40b`), so it is available offline and
+from the contract crate of the pinned Petal CLI (`v0.2.0`, commit
+`f06f82cb1bd64e9e7764b2c76dc6fb6499ca30ae`), so it is available offline and
 matches that CLI. Its directory carries the skill's name, as the Agent Skills
 format requires. Load it into your agent before extending this Petal. It is
 part of the Petal package, so editing or refreshing it changes the package
@@ -37,7 +37,7 @@ hash; Bloom does not serve it under `/petals/enso/`.
   endpoint-specific composition back into `route/files/`.
 - After changing route or domain code, run
   `scripts/check-route-architecture.sh`, route tests and Clippy,
-  `scripts/build.sh`, and `petal check --root .`.
+  `scripts/build.sh`, and `scripts/petal.sh check`.
 
 ## Domain context
 

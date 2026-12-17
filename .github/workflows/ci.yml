@@ -33,14 +33,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ripgrep
       - name: Check route architecture
         run: scripts/check-route-architecture.sh
-      - name: Install wasm-tools
-        run: cargo install wasm-tools --version 1.254.0 --locked
-      - name: Install canonical Petal toolchain
-        run: cargo install --git https://github.com/bloom-directory/petal --rev 7dd2722db5de305dd63ca4ed03591f3ab82fa40b --locked bloom-petal-cli
+      # scripts/petal.sh installs the petal CLI of the SDK commit that
+      # route/Cargo.lock pins, and the wasm-tools release it builds with, so
+      # this cache follows the lockfile.
+      - name: Cache Petal tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bloom-petal
+          key: petal-tools-${{ runner.os }}-${{ hashFiles('route/Cargo.lock') }}
       - name: Build and validate route components
         run: |
-          PETAL_BIN="$(command -v petal)" scripts/build.sh
-          petal check --root .
+          scripts/build.sh
+          scripts/petal.sh check
       - name: Checkout Bloom CLI
         uses: actions/checkout@v6
         with:

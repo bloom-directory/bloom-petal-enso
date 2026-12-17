@@ -14,10 +14,13 @@ concurrency:
 
 jobs:
   release:
-    uses: bloom-directory/petal/.github/workflows/release-petal.yml@7dd2722db5de305dd63ca4ed03591f3ab82fa40b
+    # Keep this reference pinned to the full commit SHA that defines the
+    # packaging and release contract, the commit the SDK tag in
+    # route/Cargo.toml names; a tag could move. The workflow builds and
+    # packages with the petal CLI of the SDK commit route/Cargo.lock pins.
+    uses: bloom-directory/petal/.github/workflows/release-petal.yml@f06f82cb1bd64e9e7764b2c76dc6fb6499ca30ae
     with:
       petal-name: enso
-      petal-tooling-ref: "7dd2722db5de305dd63ca4ed03591f3ab82fa40b"
       build-command: scripts/build.sh
       package-root: .
       expected-route-count: 31
