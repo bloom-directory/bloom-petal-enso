@@ -2,7 +2,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PETAL_REV="2beed2ff344ce2b0c112e07096027e1ae0404007"
 
 if [[ "${PETAL_COMPILE_TIME_SECRET+x}" == "x" ]]; then
   if [[ -z "$PETAL_COMPILE_TIME_SECRET" ]]; then
@@ -11,6 +10,10 @@ if [[ "${PETAL_COMPILE_TIME_SECRET+x}" == "x" ]]; then
   fi
   export ENSO_API_KEY="$PETAL_COMPILE_TIME_SECRET"
   unset PETAL_COMPILE_TIME_SECRET
+else
+  # The route embeds ENSO_API_KEY at compile time. Only the release secret
+  # above may supply it, never a variable left in a developer's shell.
+  unset ENSO_API_KEY
 fi
 
 # Bloom materializes composed route artifacts here after package validation.
@@ -19,17 +22,7 @@ fi
 # before it gets a chance to regenerate them.
 rm -rf -- "$ROOT/artifacts"
 
-if [[ -n "${PETAL_BIN:-}" ]]; then
-  "$PETAL_BIN" build --root "$ROOT"
-elif command -v petal >/dev/null 2>&1; then
-  petal build --root "$ROOT"
-else
-  tool_root="$ROOT/target/petal-tool"
-  cargo install \
-    --git https://github.com/bloom-directory/petal \
-    --rev "$PETAL_REV" \
-    --locked \
-    --root "$tool_root" \
-    bloom-petal-cli
-  "$tool_root/bin/petal" build --root "$ROOT"
-fi
+# Build every route component into petal/enso/. The release workflow runs
+# this with PETAL_BIN set to the CLI it built; elsewhere scripts/petal.sh runs
+# the CLI of this Petal's SDK release.
+exec "$ROOT/scripts/petal.sh" build
