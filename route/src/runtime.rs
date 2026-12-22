@@ -1,6 +1,37 @@
 use alloy::primitives::U256;
 use petal::sdk::{EvmTransaction, HttpRequest, HttpResponse, OutboxInspection, StagedTransaction};
 
+/// A failed `tx_stage`, split by whether the transaction can be in the outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageError {
+    /// Bloom refused it before writing it, so a retry cannot duplicate it.
+    Refused(String),
+    /// Staging failed in a way that may have left it in the outbox.
+    Uncertain(String),
+}
+
+impl StageError {
+    /// Classify a failed `petal::sdk::tx_stage`. Call it straight after that
+    /// call: the next host call replaces the reason it reads.
+    ///
+    /// Bloom reports the checks it makes before the outbox write as
+    /// `denied: `, `invalid: ` or `not found: `, and every failure from the
+    /// write onward as `backend: `. With `host-error-detail` the SDK records a
+    /// reason only for a message that begins with such a label, so only a
+    /// recorded reason shows that nothing was written. The status alone
+    /// cannot be used: the SDK finds it anywhere in the text, so a backend
+    /// `Permission denied` has the status `Denied` and no reason.
+    pub fn from_sdk(error: &petal::SdkError) -> Self {
+        let message = petal::sdk::describe_error(error);
+        match (error, petal::sdk::last_host_reason()) {
+            (petal::SdkError::Host(status), Some((recorded, _))) if *status == recorded => {
+                Self::Refused(message)
+            }
+            _ => Self::Uncertain(message),
+        }
+    }
+}
+
 /// Result of a generic `eth_call`.
 ///
 /// `return_data` is always `0x`-prefixed hex. When `success` is `false` the
@@ -23,9 +54,10 @@ pub trait Host {
     fn put(&mut self, key: &str, value: &[u8], secret: bool) -> Result<(), String>;
     fn put_new(&mut self, key: &str, value: &[u8], secret: bool) -> Result<(), String>;
     fn delete_if(&mut self, key: &str, expected: &[u8]) -> Result<(), String>;
-    fn vfs_read(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String>;
+    /// Keeps the SDK error so the host status of a failed read survives.
+    fn vfs_read(&mut self, path: &str, max: usize) -> Result<Vec<u8>, petal::SdkError>;
     fn chain_read(&mut self, chain: &str, method: &str, params: &str) -> Result<String, String>;
-    fn tx_stage(&mut self, tx: &EvmTransaction) -> Result<StagedTransaction, String>;
+    fn tx_stage(&mut self, tx: &EvmTransaction) -> Result<StagedTransaction, StageError>;
     fn tx_confirm(
         &mut self,
         wallet: &str,
@@ -126,8 +158,8 @@ impl Host for BloomHost {
         petal::sdk::store_del_if_value(key, expected).map_err(|error| error.message())
     }
 
-    fn vfs_read(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
-        petal::sdk::vfs_read(path, max).map_err(|error| error.message())
+    fn vfs_read(&mut self, path: &str, max: usize) -> Result<Vec<u8>, petal::SdkError> {
+        petal::sdk::vfs_read(path, max)
     }
 
     fn chain_read(&mut self, chain: &str, method: &str, params: &str) -> Result<String, String> {
@@ -142,8 +174,11 @@ impl Host for BloomHost {
         })
     }
 
-    fn tx_stage(&mut self, tx: &EvmTransaction) -> Result<StagedTransaction, String> {
-        petal::sdk::tx_stage(tx).map_err(|error| error.message())
+    fn tx_stage(&mut self, tx: &EvmTransaction) -> Result<StagedTransaction, StageError> {
+        // The SDK refuses a malformed wallet with no reason recorded, which
+        // would read as uncertain, so check it here: Bloom is never called.
+        petal::validate_wallet_id(&tx.wallet).map_err(StageError::Refused)?;
+        petal::sdk::tx_stage(tx).map_err(|error| StageError::from_sdk(&error))
     }
 
     fn tx_confirm(
@@ -416,5 +451,63 @@ mod tests {
         assert!(rpc_quantity("").is_err());
         assert!(rpc_quantity("not-a-number").is_err());
         assert!(rpc_quantity("0xzz").is_err());
+    }
+
+    #[test]
+    fn only_bloom_checks_before_the_outbox_write_count_as_refusals() {
+        use StageError::{Refused, Uncertain};
+        // `bloom_error` is the error `petal::sdk::tx_stage` returns for
+        // Bloom's text, with the reason the SDK records for it.
+        let cases = [
+            ("denied: tx.outbox", Refused("denied: tx.outbox".into())),
+            (
+                "invalid: data-hex must be canonical 0x-prefixed hex",
+                Refused("invalid: data-hex must be canonical 0x-prefixed hex".into()),
+            ),
+            (
+                "not found: chain base",
+                Refused("not found: chain base".into()),
+            ),
+            // The label decides, not the status the SDK reads from the text.
+            (
+                "invalid: wallet: wallet not found",
+                Refused("not found: wallet: wallet not found".into()),
+            ),
+            (
+                "backend: stage EVM outbox: write mev risk: Permission denied (os error 13)",
+                Uncertain("denied".into()),
+            ),
+            (
+                "backend: read staged EVM plan: invalid utf-8",
+                Uncertain("invalid".into()),
+            ),
+            (
+                "backend: stage EVM outbox: write mev risk: No space left on device",
+                Uncertain(
+                    "backend: stage EVM outbox: write mev risk: No space left on device".into(),
+                ),
+            ),
+            (
+                "UNSUPPORTED_VERSION: tx.outbox",
+                Uncertain("UNSUPPORTED_VERSION: tx.outbox".into()),
+            ),
+            // A label with no reason after it records none, so it fails safe.
+            ("denied: ", Uncertain("denied".into())),
+            ("", Uncertain(String::new())),
+        ];
+        for (bloom, expected) in cases {
+            let error = petal::testing::bloom_error(bloom);
+            assert_eq!(StageError::from_sdk(&error), expected, "{bloom:?}");
+        }
+    }
+
+    #[test]
+    fn a_reason_left_by_another_call_does_not_make_a_refusal() {
+        let backend = petal::testing::bloom_error("backend: stage EVM outbox: header not found");
+        let _ = petal::testing::bloom_error("denied: tx.outbox");
+        assert_eq!(
+            StageError::from_sdk(&backend),
+            StageError::Uncertain("not found".into())
+        );
     }
 }
