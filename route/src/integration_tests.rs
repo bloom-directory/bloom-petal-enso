@@ -318,9 +318,9 @@ impl Host for MockHost {
         if let Some(limit) = self.stage_fail_after
             && self.stage_count > limit
         {
-            return Err(StageError::from_host(
-                "denied: simulated staging failure".into(),
-            ));
+            return Err(StageError::from_sdk(&petal::testing::bloom_error(
+                "denied: simulated staging failure",
+            )));
         }
         self.tx_counter += 1;
         self.staged_data.push(tx.data_hex.clone());
@@ -332,9 +332,9 @@ impl Host for MockHost {
         };
         self.staged.insert(id.clone(), staged.clone());
         if std::mem::take(&mut self.fail_next_stage_after_write) {
-            return Err(StageError::from_host(
-                "backend: stage EVM outbox: write mev risk: No space left on device".into(),
-            ));
+            return Err(StageError::from_sdk(&petal::testing::bloom_error(
+                "backend: stage EVM outbox: write mev risk: No space left on device",
+            )));
         }
         if let Some(session_id) = self.abandon_on_stage.take() {
             self.concurrent_result = Some(crate::workflow::abandon(
